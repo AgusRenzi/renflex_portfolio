@@ -1,0 +1,349 @@
+// Prisma 7: la URL de conexión vive en prisma.config.js (migraciones)
+// y en src/lib/prisma.js (runtime, vía @prisma/adapter-pg).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Condition {
+  NEW
+  USED
+}
+
+enum DeviceType {
+  IPHONE
+  MACBOOK
+  IPAD
+  PLAYSTATION
+}
+
+enum Role {
+  CUSTOMER
+  ADMIN
+}
+
+enum Currency {
+  USD
+  ARS
+}
+
+enum UnitStatus {
+  IN_STOCK
+  SOLD
+  GIVEN // entregada como pago a un proveedor
+}
+
+enum PaymentKind {
+  MONEY
+  DEVICE // un equipo del stock entregado como parte de pago
+}
+
+enum PurchaseKind {
+  PURCHASE // compra a un proveedor
+  TRADE_IN // equipo que entró como parte de pago en una venta
+}
+
+enum InquiryType {
+  SELL
+  TRADE
+  BUY
+}
+
+// Categorías del catálogo: se crean y editan desde el panel
+model Category {
+  id        Int       @id @default(autoincrement())
+  name      String
+  slug      String    @unique
+  sortOrder Int       @default(0)
+  active    Boolean   @default(true)
+  products  Product[]
+}
+
+model Product {
+  id            Int        @id @default(autoincrement())
+  name          String
+  categoryId    Int
+  category      Category   @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  condition     Condition
+  capacity      String?
+  color         String?
+  batteryHealth Int?
+  priceUsd      Int
+  stock         Int        @default(0) // cantidad de unidades IN_STOCK (se recalcula sola)
+  imageUrl      String?
+  note          String? // ej. "Sellado", "Garantía Apple hasta mayo 2027"
+  featured      Boolean    @default(false)
+  active        Boolean    @default(true)
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+  inquiries     Inquiry[]
+  units         Unit[]
+  saleItems     SaleItem[]
+  // Solo para el panel (nunca salen en la API pública)
+  supplierId    Int?
+  supplier      Supplier?  @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  costUsd       Int? // precio de costo de referencia
+  fromSupplier  Boolean    @default(false) // lo tiene el proveedor: se compra al venderlo
+
+  @@index([active, categoryId])
+}
+
+model TradeModel {
+  id         Int          @id @default(autoincrement())
+  deviceType DeviceType
+  name       String       @unique
+  sortOrder  Int          @default(0)
+  active     Boolean      @default(true)
+  prices     TradePrice[]
+}
+
+model TradePrice {
+  id           Int        @id @default(autoincrement())
+  modelId      Int
+  model        TradeModel @relation(fields: [modelId], references: [id], onDelete: Cascade)
+  capacity     String
+  basePriceUsd Int
+  updatedAt    DateTime   @updatedAt
+
+  @@unique([modelId, capacity])
+}
+
+model Inquiry {
+  id            Int         @id @default(autoincrement())
+  type          InquiryType
+  name          String
+  phone         String
+  town          String
+  summary       String
+  payload       Json?
+  estimateUsd   Int?
+  productId     Int?
+  product       Product?    @relation(fields: [productId], references: [id], onDelete: SetNull)
+  differenceUsd Int?
+  wanted        String? // lo que pide por encargo cuando no está en stock
+  userId        Int?
+  user          User?       @relation(fields: [userId], references: [id], onDelete: SetNull)
+  attended      Boolean     @default(false)
+  createdAt     DateTime    @default(now())
+
+  @@index([attended, createdAt])
+}
+
+// Configuración editable desde el panel (ej. "quoteRules": reglas del cotizador)
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+// ── Usuarios ────────────────────────────────────────────────
+// Los clientes se registran desde la web. Los admins solo se crean
+// con `npm run admin:create` y tienen su % de la ganancia.
+model User {
+  id           Int          @id @default(autoincrement())
+  name         String
+  email        String?      @unique // sin email ni clave: cliente cargado desde una venta (no tiene cuenta web)
+  phone        String?
+  town         String?
+  passwordHash String?
+  role         Role         @default(CUSTOMER)
+  sharePct     Int          @default(0)
+  active       Boolean      @default(true)
+  createdAt    DateTime     @default(now())
+  inquiries    Inquiry[]
+  purchases    Sale[]       @relation("SaleCustomer")
+  withdrawals  Withdrawal[]
+}
+
+// ── Stock y movimientos ─────────────────────────────────────
+// Montos guardados en las dos monedas con la cotización del día
+// (rate = pesos por dólar).
+
+// Un equipo físico, con su propio costo
+model Unit {
+  id           Int        @id @default(autoincrement())
+  productId    Int
+  product      Product    @relation(fields: [productId], references: [id], onDelete: Restrict)
+  purchaseId   Int?
+  purchase     Purchase?  @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  costUsd      Float? // null = costo sin cargar
+  costArs      Float?
+  listPriceUsd Int? // precio de venta previsto; si es null, el del producto
+  status       UnitStatus @default(IN_STOCK)
+  serial       String? // IMEI o número de serie
+  note         String?
+  createdAt    DateTime   @default(now())
+  saleItem     SaleItem?
+  givenIn      PurchasePayment? // si se entregó como pago a un proveedor
+
+  @@index([productId, status])
+}
+
+model Purchase {
+  id        Int          @id @default(autoincrement())
+  date      DateTime
+  kind      PurchaseKind @default(PURCHASE)
+  supplier  String?
+  currency  Currency
+  rate      Float
+  totalUsd  Float
+  totalArs  Float
+  note      String?
+  saleId    Int?         @unique // canje recibido en esa venta
+  sale      Sale?        @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  units     Unit[]
+  supplierId Int?
+  supplierRef Supplier?   @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  // Deuda con el proveedor: total (en `currency`) − lo que ya cubren los pagos
+  paidAmount Float             @default(0)
+  payments   PurchasePayment[]
+  // Saldo acordado con el proveedor (ej. en pesos, en cuotas). Si está, la
+  // deuda es debtAmount − pagos en plata, en debtCurrency
+  debtCurrency Currency?
+  debtAmount   Float?
+  paymentPlan  String?
+  createdAt DateTime     @default(now())
+
+  @@index([date])
+}
+
+model Sale {
+  id            Int        @id @default(autoincrement())
+  date          DateTime
+  customerName  String?
+  customerPhone String?
+  customerId    Int?
+  customer      User?      @relation("SaleCustomer", fields: [customerId], references: [id], onDelete: SetNull)
+  currency      Currency
+  rate          Float
+  paymentMethod String?
+  totalUsd      Float
+  totalArs      Float
+  costUsd       Float
+  profitUsd     Float
+  profitArs     Float
+  tradeInUsd    Float      @default(0)
+  note          String?
+  items         SaleItem[]
+  tradeIn       Purchase?
+  // Lo que el cliente tiene que pagar (acordado, en la moneda que va a pagar)
+  balanceCurrency Currency      @default(USD)
+  balanceAmount   Float         @default(0)
+  collectedAmount Float         @default(0)
+  paymentPlan     String? // ej. "$240.000 todos los miércoles"
+  payments        SalePayment[]
+  // "Venta por proveedor": la compra al proveedor que se hizo junto con la venta
+  linkedPurchaseId Int? @unique
+  createdAt     DateTime   @default(now())
+
+  @@index([date])
+}
+
+model SaleItem {
+  id          Int      @id @default(autoincrement())
+  saleId      Int
+  sale        Sale     @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  unitId      Int?     @unique
+  unit        Unit?    @relation(fields: [unitId], references: [id], onDelete: SetNull)
+  productId   Int?
+  product     Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  description String
+  priceUsd    Float
+  priceArs    Float
+  costUsd     Float? // null = el costo no estaba cargado
+}
+
+model Expense {
+  id          Int      @id @default(autoincrement())
+  date        DateTime
+  category    String // nafta, publicidad, envíos…
+  description String?
+  currency    Currency
+  rate        Float
+  amountUsd   Float
+  amountArs   Float
+  createdAt   DateTime @default(now())
+
+  @@index([date])
+}
+
+// Lo que cada socio saca contra su parte de la ganancia
+model Withdrawal {
+  id        Int      @id @default(autoincrement())
+  date      DateTime
+  partnerId Int
+  partner   User     @relation(fields: [partnerId], references: [id], onDelete: Restrict)
+  currency  Currency
+  rate      Float
+  amountUsd Float
+  amountArs Float
+  note      String?
+  createdAt DateTime @default(now())
+
+  @@index([date])
+}
+
+// Cobros de una venta (pueden ser en cuotas y en otra moneda)
+model SalePayment {
+  id        Int      @id @default(autoincrement())
+  saleId    Int
+  sale      Sale     @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  date      DateTime
+  currency  Currency
+  rate      Float
+  amount    Float // en `currency`
+  amountUsd Float
+  amountArs Float
+  covers    Float // cuánto del saldo cancela, en la moneda del saldo
+  method    String?
+  note      String?
+  createdAt DateTime @default(now())
+
+  @@index([date])
+}
+
+// Pagos a un proveedor: con plata o entregándole un equipo del stock
+model PurchasePayment {
+  id         Int         @id @default(autoincrement())
+  purchaseId Int
+  purchase   Purchase    @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  date       DateTime
+  kind       PaymentKind @default(MONEY)
+  currency   Currency
+  rate       Float
+  amount     Float
+  amountUsd  Float
+  amountArs  Float
+  covers     Float // cuánto de la deuda cancela, en la moneda de la deuda
+  salePaymentId Int? // pagado junto con ese cobro al cliente (venta por proveedor)
+  unitId     Int?        @unique
+  unit       Unit?       @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  note       String?
+  createdAt  DateTime    @default(now())
+
+  @@index([date])
+}
+
+// Proveedores: de quién es cada producto y a quién se le debe
+model Supplier {
+  id        Int        @id @default(autoincrement())
+  name      String     @unique
+  phone     String?
+  note      String?
+  active    Boolean    @default(true)
+  createdAt DateTime   @default(now())
+  products  Product[]
+  purchases Purchase[]
+}
+
+// Fotos subidas desde el panel (Vercel no guarda archivos). Tabla aparte: los listados de productos no las cargan.
+model ProductImage {
+  id        Int      @id @default(autoincrement())
+  mime      String
+  data      Bytes
+  createdAt DateTime @default(now())
+}
